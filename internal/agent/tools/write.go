@@ -157,7 +157,7 @@ func NewWriteTool(lspClients *csync.Map[string, *lsp.Client], permissions permis
 			}
 
 			recordFileWrite(filePath)
-			recordFileRead(filePath)
+			RecordFileRead(filePath)
 
 			notifyLSPs(ctx, lspClients, params.FilePath)
 

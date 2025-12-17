@@ -119,7 +119,7 @@ func TestMultiEditSequentialApplication(t *testing.T) {
 	_ = NewMultiEditTool(lspClients, permissions, files, tmpDir)
 
 	// Simulate reading the file first.
-	recordFileRead(testFile)
+	RecordFileRead(testFile)
 
 	// Manually test the sequential application logic.
 	currentContent := content

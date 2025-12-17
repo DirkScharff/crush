@@ -161,6 +161,72 @@ func TestCoderAgent(t *testing.T) {
 				require.NoError(t, err)
 				require.Contains(t, strings.ToLower(string(content)), "hello from crush")
 			})
+			t.Run("edit without prior read triggers injection", func(t *testing.T) {
+				agent, env := setupAgent(t, pair)
+
+				session, err := env.sessions.Create(t.Context(), "New Session")
+				require.NoError(t, err)
+
+				// First run: model will try to edit without reading
+				res, err := agent.Run(t.Context(), SessionAgentCall{
+					Prompt:          "change the print statement in main.go to say hello from crush",
+					SessionID:       session.ID,
+					MaxOutputTokens: 10000,
+				})
+				// We expect this to succeed because of auto-injection
+				require.NoError(t, err)
+				assert.NotNil(t, res)
+
+				msgs, err := env.messages.List(t.Context(), session.ID)
+				require.NoError(t, err)
+
+				// Verify that both View and Edit tool calls exist in the history
+				foundInjectedView := false
+				foundEdit := false
+				var viewToolCallID string
+
+				for _, msg := range msgs {
+					if msg.Role == message.Assistant {
+						for _, tc := range msg.ToolCalls() {
+							if tc.Name == tools.ViewToolName {
+								// Check if this is an injected view call
+								if strings.HasPrefix(tc.ID, "injected-view-") {
+									foundInjectedView = true
+									viewToolCallID = tc.ID
+								}
+							}
+							if tc.Name == tools.EditToolName {
+								foundEdit = true
+							}
+						}
+					}
+				}
+
+				require.True(t, foundInjectedView, "Expected to find injected View tool call")
+				require.True(t, foundEdit, "Expected to find Edit tool call")
+
+				// Verify that the View tool result exists (file contents were returned)
+				foundViewResult := false
+				for _, msg := range msgs {
+					if msg.Role == message.Tool {
+						for _, tr := range msg.ToolResults() {
+							if tr.ToolCallID == viewToolCallID && !tr.IsError {
+								// Check that file contents are present
+								content := tr.Content
+								if strings.Contains(content, "package main") || strings.Contains(content, "main.go") {
+									foundViewResult = true
+									break
+								}
+							}
+						}
+						if foundViewResult {
+							break
+						}
+					}
+				}
+
+				require.True(t, foundViewResult, "Expected to find View tool result with file contents")
+			})
 			t.Run("bash tool", func(t *testing.T) {
 				agent, env := setupAgent(t, pair)
 

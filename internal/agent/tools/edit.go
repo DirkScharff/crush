@@ -160,7 +160,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 	}
 
 	recordFileWrite(filePath)
-	recordFileRead(filePath)
+	RecordFileRead(filePath)
 
 	return fantasy.WithResponseMetadata(
 		fantasy.NewTextResponse("File created: "+filePath),
@@ -293,7 +293,7 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 	}
 
 	recordFileWrite(filePath)
-	recordFileRead(filePath)
+	RecordFileRead(filePath)
 
 	return fantasy.WithResponseMetadata(
 		fantasy.NewTextResponse("Content deleted from file: "+filePath),
@@ -428,7 +428,7 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 	}
 
 	recordFileWrite(filePath)
-	recordFileRead(filePath)
+	RecordFileRead(filePath)
 
 	return fantasy.WithResponseMetadata(
 		fantasy.NewTextResponse("Content replaced in file: "+filePath),

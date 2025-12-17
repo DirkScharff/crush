@@ -91,8 +91,9 @@ type sessionAgent struct {
 	disableAutoSummarize bool
 	isYolo               bool
 
-	messageQueue   *csync.Map[string, []SessionAgentCall]
-	activeRequests *csync.Map[string, context.CancelFunc]
+	messageQueue    *csync.Map[string, []SessionAgentCall]
+	activeRequests  *csync.Map[string, context.CancelFunc]
+	contextInjector *ContextInjector
 }
 
 type SessionAgentOptions struct {
@@ -124,6 +125,7 @@ func NewSessionAgent(
 		isYolo:               opts.IsYolo,
 		messageQueue:         csync.NewMap[string, []SessionAgentCall](),
 		activeRequests:       csync.NewMap[string, context.CancelFunc](),
+		contextInjector:      NewContextInjector(),
 	}
 }
 
@@ -329,6 +331,26 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
 		OnToolResult: func(result fantasy.ToolResultContent) error {
+			// Check if this is an edit that failed due to no prior read
+			sessionID := currentAssistant.SessionID
+			if sessionID != "" && result.ToolName == "edit" && a.isEditError(result) {
+				filePath := a.extractFilePathFromEdit(result)
+				injected, err := a.contextInjector.InjectReadIfNeeded(
+					sessionID,
+					filePath,
+					a.createFakeToolCall(result),
+					result,
+				)
+				if err != nil {
+					return err
+				}
+				if injected {
+					// Rewrite conversation history to include the injected read
+					// Then retry the edit operation
+					return a.handleInjectedRead(sessionID, result)
+				}
+			}
+
 			toolResult := a.convertToToolResult(result)
 			_, createMsgErr := a.messages.Create(genCtx, currentAssistant.SessionID, message.CreateMessageParams{
 				Role: message.Tool,
@@ -859,6 +881,170 @@ func (a *sessionAgent) CancelAll() {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
+}
+
+// isEditError checks if a tool result represents an edit error due to no prior read
+func (a *sessionAgent) isEditError(result fantasy.ToolResultContent) bool {
+	errText := ""
+	if r, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result.Result); ok {
+		errText = r.Error.Error()
+	}
+	return errText != "" && strings.Contains(errText, "you must read the file before editing it. Use the View tool first")
+}
+
+// extractFilePathFromEdit extracts the file path from an edit tool result
+func (a *sessionAgent) extractFilePathFromEdit(result fantasy.ToolResultContent) string {
+	// Try to extract from error message
+	errText := ""
+	if r, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result.Result); ok {
+		errText = r.Error.Error()
+	}
+	// Look for file path in error like: "edit C:/path/to/file.go old_string not found"
+	parts := strings.Split(errText, " ")
+	if len(parts) > 1 {
+		return parts[1]
+	}
+	return ""
+}
+
+// createFakeToolCall creates a minimal tool call for the context injector
+func (a *sessionAgent) createFakeToolCall(result fantasy.ToolResultContent) fantasy.ToolCall {
+	return fantasy.ToolCall{
+		ID:   result.ToolCallID,
+		Name: result.ToolName,
+	}
+}
+
+// handleInjectedRead handles the case when a read is injected before an edit
+func (a *sessionAgent) handleInjectedRead(sessionID string, failedEdit fantasy.ToolResultContent) error {
+	// Extract file path from the failed edit
+	filePath := a.extractFilePathFromEdit(failedEdit)
+	if filePath == "" {
+		slog.Error("Could not extract file path from edit failure",
+			"session_id", sessionID)
+		return nil
+	}
+
+	// Perform the actual read operation to get file contents
+	content, err := tools.PerformActualFileRead(filePath)
+	if err != nil {
+		slog.Error("Failed to perform auto-read",
+			"error", err,
+			"file_path", filePath)
+		return nil
+	}
+
+	// Get the current assistant message that attempted the edit
+	msgs, err := a.messages.List(context.Background(), sessionID)
+	if err != nil {
+		slog.Error("Failed to list messages for history rewriting",
+			"error", err,
+			"session_id", sessionID)
+		return nil
+	}
+
+	// Find the assistant message with the failed edit tool call
+	var assistantMsg *message.Message
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg := msgs[i]
+		if msg.Role == message.Assistant {
+			assistantMsg = &msg
+			break
+		}
+	}
+
+	if assistantMsg == nil {
+		slog.Error("Could not find assistant message for history rewriting",
+			"session_id", sessionID)
+		return nil
+	}
+
+	// Create a fake View tool call (as if the model requested it)
+	viewToolCall := message.ToolCall{
+		ID:       "injected-view-" + failedEdit.ToolCallID,
+		Name:     "view",
+		Input:    fmt.Sprintf(`{"file_path":"%s"}`, filePath),
+		Finished: true,
+	}
+
+	// Create the View tool result with actual file contents
+	viewToolResult := message.ToolResult{
+		ToolCallID: viewToolCall.ID,
+		Name:       "view",
+		Content:    content,
+		IsError:    false,
+	}
+
+	// Save the view result to messages
+	_, err = a.messages.Create(context.Background(), sessionID, message.CreateMessageParams{
+		Role:  message.Tool,
+		Parts: []message.ContentPart{viewToolResult},
+	})
+	if err != nil {
+		slog.Error("Failed to create view result message",
+			"error", err,
+			"session_id", sessionID)
+		return nil
+	}
+
+	// Now we need to retry the edit. We'll do this by creating a new assistant message
+	// that includes both the View call (already finished) and the Edit call.
+	// This will trigger the fantasy agent to execute the edit tool.
+
+	// Find the original edit tool call from the assistant message
+	var originalEditCall *message.ToolCall
+	for _, tc := range assistantMsg.ToolCalls() {
+		if tc.Name == "edit" && tc.ID == failedEdit.ToolCallID {
+			originalEditCall = &tc
+			break
+		}
+	}
+
+	if originalEditCall == nil {
+		slog.Error("Could not find original edit tool call",
+			"session_id", sessionID,
+			"tool_call_id", failedEdit.ToolCallID)
+		return nil
+	}
+
+	// Create a new assistant message with both the View and Edit calls
+	newAssistantMsg := &message.Message{
+		Role:      message.Assistant,
+		SessionID: sessionID,
+		Parts:     []message.ContentPart{},
+	}
+
+	// Add the fake View tool call (already finished)
+	newAssistantMsg.AddToolCall(viewToolCall)
+
+	// Add the original Edit tool call (not finished yet, so it will be executed)
+	editCallForRetry := message.ToolCall{
+		ID:       originalEditCall.ID,
+		Name:     originalEditCall.Name,
+		Input:    originalEditCall.Input,
+		Finished: false, // Not finished - this will trigger execution
+	}
+	newAssistantMsg.AddToolCall(editCallForRetry)
+
+	// Create the new assistant message in the database
+	_, err = a.messages.Create(context.Background(), sessionID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: newAssistantMsg.Parts,
+	})
+	if err != nil {
+		slog.Error("Failed to create new assistant message for retry",
+			"error", err,
+			"session_id", sessionID)
+		return nil
+	}
+
+	// The fantasy agent will now see this new assistant message with an unfinished edit call
+	// and will execute it. We return nil to allow normal processing to continue.
+	slog.Info("Auto-injected read before edit - retrying edit operation",
+		"session_id", sessionID,
+		"file_path", filePath)
+
+	return nil
 }
 
 func (a *sessionAgent) IsBusy() bool {

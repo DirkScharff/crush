@@ -186,7 +186,11 @@ func NewViewTool(lspClients *csync.Map[string, *lsp.Client], permissions permiss
 			}
 			output += "\n</file>\n"
 			output += getDiagnostics(filePath, lspClients)
-			recordFileRead(filePath)
+			RecordFileRead(filePath)
+			sessionID := GetSessionFromContext(ctx)
+			if sessionID != "" {
+				RecordTurnFileRead(sessionID, filePath)
+			}
 			return fantasy.WithResponseMetadata(
 				fantasy.NewTextResponse(output),
 				ViewResponseMetadata{
